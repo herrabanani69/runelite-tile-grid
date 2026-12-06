@@ -18,29 +18,19 @@ import java.awt.image.DataBufferInt;
 
 /**
  * Draws the grid by blending its line pixels straight into the client's frame buffer (see
- * TileGridRaster), so per frame only the pixels the lines cover are touched. The pixel list is
- * rebuilt only when something the grid depends on changes (camera, viewport, player position,
- * settings, game tick); otherwise last frame's list is reused. If the frame buffer can't be written
- * directly (unknown pixel format or a non-translation transform), it falls back to the off-screen
- * image path, which only clears, recolours and blends the area the grid covers.
+ * TileGridRaster), so per frame only the pixels the lines cover are touched. If the frame buffer
+ * can't be written directly (unknown pixel format or a non-translation transform), it falls back to
+ * the off-screen image path, which only clears, recolours and blends the area the grid covers.
  */
 class TileGridOverlay extends Overlay {
     private final Client client;
     private final TileGridConfig config;
 
     private BufferedImage _bufferedImage;
-    // what the cached grid was drawn for, and the area of the image it covers
-    private double[] lastKey;
-    private int bx0, by0, bx1, by1; // drawn area (x1/y1 exclusive); empty when bx1 <= bx0
-    // the grid is a slanted shape, so most of its bounding box is empty: per band of rows, the
-    // left/right edge of what was actually drawn, so only that part is blended onto the screen
-    private static final int BAND = 16;
-    private int[] bandMin = new int[0];
-    private int[] bandMax = new int[0];
+    // area of the fallback image the last grid covered (x1/y1 exclusive); empty when bx1 <= bx0
+    private int bx0, by0, bx1, by1;
     // direct mode: the grid as a pixel list blended straight into the game's frame buffer
     private final TileGridRaster raster = new TileGridRaster();
-    private boolean rasterValid;
-    private int rasterRgb;
 
     private static final int UNWALKABLE_MASK =
                 CollisionDataFlag.BLOCK_MOVEMENT_FULL |
@@ -61,7 +51,6 @@ class TileGridOverlay extends Overlay {
         if (_bufferedImage == null || _bufferedImage.getWidth() != client.getCanvas().getWidth() || _bufferedImage.getHeight() != client.getCanvas().getHeight()) {
             _bufferedImage = new BufferedImage(client.getCanvas().getWidth(), client.getCanvas().getHeight(), BufferedImage.TYPE_INT_ARGB);
             bx1 = bx0; // nothing drawn in the new image
-            lastKey = null;
         }
         return _bufferedImage;
     }
@@ -103,42 +92,6 @@ class TileGridOverlay extends Overlay {
         if (clip == null) {
             clip = new Rectangle(0, 0, client.getCanvas().getWidth(), client.getCanvas().getHeight());
         }
-
-        // reuse last frame's grid if nothing it depends on has changed
-        Color cfgOver = config.overworldGridColor();
-        Color cfgOther = config.otherGridColor();
-        double[] key = new double[] {
-            client.isGpu() ? client.getCameraFpX() : client.getCameraX(),
-            client.isGpu() ? client.getCameraFpY() : client.getCameraY(),
-            client.isGpu() ? client.getCameraFpZ() : client.getCameraZ(),
-            client.isGpu() ? client.getCameraFpPitch() : client.getCameraPitch(),
-            client.isGpu() ? client.getCameraFpYaw() : client.getCameraYaw(),
-            client.getScale(), client.getViewportWidth(), client.getViewportHeight(),
-            client.getViewportXOffset(), client.getViewportYOffset(),
-            client.getCanvas().getWidth(), client.getCanvas().getHeight(),
-            playerTrueX, playerTrueY, playerSmoothX, playerSmoothY, plane,
-            client.getTickCount(), // refresh at least once a tick (doors, bridges)
-            cfgOver.getRGB(), cfgOther.getRGB(), config.lineThickness(), config.gridDistance(),
-            config.doWalkableCheck() ? 1 : 0, config.doFadeOut() ? 1 : 0,
-            config.fadeOutDistance(), config.fadeOutTaper(),
-            directMode, tx, ty, clip.x, clip.y, clip.width, clip.height,
-            bp == null ? 0 : bp.getWidth(), bp == null ? 0 : bp.getHeight()
-        };
-        if (java.util.Arrays.equals(key, lastKey)) {
-            if (directMode >= 0 && rasterValid) {
-                if (!raster.sorted) {
-                    raster.finish(); // the grid is holding still: put it in memory order once
-                }
-                raster.blend(bp.getPixels(), rasterRgb, directMode);
-                return null;
-            }
-            if (directMode < 0 && _bufferedImage != null) {
-                blit(graphics);
-                return null;
-            }
-        }
-        lastKey = key;
-        rasterValid = false;
 
         int[][] collisionData = null;
         boolean doWalkableCheck = config.doWalkableCheck();
@@ -264,12 +217,10 @@ class TileGridOverlay extends Overlay {
             Color realColor = isOverworld ? config.overworldGridColor() : config.otherGridColor();
             // the clip and points are in graphics space; the buffer is in device space
             Rectangle devClip = new Rectangle(clip.x + tx, clip.y + ty, clip.width, clip.height);
-            raster.begin(bp.getWidth(), bp.getHeight());
-            rasterLines(realColor.getAlpha(), hDists, hPoints, tx, ty, devClip, false);
-            rasterLines(realColor.getAlpha(), vDists, vPoints, tx, ty, devClip, true);
-            rasterRgb = realColor.getRGB() & 0x00FFFFFF;
-            rasterValid = true;
-            raster.blend(bp.getPixels(), rasterRgb, directMode);
+            raster.begin(bp.getWidth(), bp.getHeight(), config.lineThickness());
+            rasterLines(realColor.getAlpha(), hDists, hPoints, tx, ty, devClip);
+            rasterLines(realColor.getAlpha(), vDists, vPoints, tx, ty, devClip);
+            raster.blend(bp.getPixels(), realColor.getRGB() & 0x00FFFFFF, directMode);
             return null;
         }
 
@@ -320,7 +271,6 @@ class TileGridOverlay extends Overlay {
                 drawLines(bufferedGraphics, alpha, hDists, hPoints, width, height);
                 drawLines(bufferedGraphics, alpha, vDists, vPoints, width, height);
                 applyColorAndAlpha(bufferedImage, rgbInt, nx0, ny0, nx1, ny1);
-                measureBands(bufferedImage, nx0, ny0, nx1, ny1);
                 bx0 = nx0;
                 by0 = ny0;
                 bx1 = nx1;
@@ -361,11 +311,10 @@ class TileGridOverlay extends Overlay {
     }
 
     // same strength per line as drawLines(), but into the pixel list
-    private void rasterLines(int alpha, float[] distances, Point[] points, int tx, int ty, Rectangle clip, boolean skipFirst) {
+    private void rasterLines(int alpha, float[] distances, Point[] points, int tx, int ty, Rectangle clip) {
         boolean doFadeOut = config.doFadeOut();
         int fadeOutDistanceSqr = config.fadeOutDistance() * config.fadeOutDistance();
         double fadeOutTaper = config.fadeOutTaper() * config.fadeOutTaper();
-        int thickness = config.lineThickness();
         for (int i = 0; i + 1 < points.length; i += 2) {
             Point p1 = points[i];
             Point p2 = points[i + 1];
@@ -383,7 +332,7 @@ class TileGridOverlay extends Overlay {
             if (a < 3) {
                 continue; // under ~1% strength: can't be seen, don't spend time on it
             }
-            raster.line(p1.getX() + tx, p1.getY() + ty, p2.getX() + tx, p2.getY() + ty, a, thickness, skipFirst, clip);
+            raster.line(p1.getX() + tx, p1.getY() + ty, p2.getX() + tx, p2.getY() + ty, a, clip);
         }
     }
 
@@ -397,51 +346,7 @@ class TileGridOverlay extends Overlay {
         if (bx1 <= bx0 || by1 <= by0) {
             return;
         }
-        for (int b = 0; b < bandMin.length; b++) {
-            if (bandMax[b] < bandMin[b]) {
-                continue; // nothing drawn in this band
-            }
-            int y0 = by0 + b * BAND;
-            int y1 = Math.min(by1, y0 + BAND);
-            int x0 = bandMin[b];
-            int x1 = bandMax[b] + 1;
-            graphics.drawImage(_bufferedImage, x0, y0, x1, y1, x0, y0, x1, y1, null);
-        }
-    }
-
-    // left/right edge of the drawn pixels in each band of rows
-    private void measureBands(BufferedImage image, int x0, int y0, int x1, int y1) {
-        int[] pixels = ((DataBufferInt) image.getRaster().getDataBuffer()).getData();
-        int w = image.getWidth();
-        int bands = (y1 - y0 + BAND - 1) / BAND;
-        if (bandMin.length != bands) {
-            bandMin = new int[bands];
-            bandMax = new int[bands];
-        }
-        for (int b = 0; b < bands; b++) {
-            int lo = Integer.MAX_VALUE;
-            int hi = Integer.MIN_VALUE;
-            int ys = y0 + b * BAND;
-            int ye = Math.min(y1, ys + BAND);
-            for (int y = ys; y < ye; y++) {
-                int row = y * w;
-                // from the left: first drawn pixel (only need to look left of what we already found)
-                for (int x = x0; x < Math.min(lo, x1); x++) {
-                    if ((pixels[row + x] >>> 24) != 0) {
-                        lo = x;
-                        break;
-                    }
-                }
-                for (int x = x1 - 1; x > Math.max(hi, x0 - 1); x--) {
-                    if ((pixels[row + x] >>> 24) != 0) {
-                        hi = x;
-                        break;
-                    }
-                }
-            }
-            bandMin[b] = lo;
-            bandMax[b] = hi;
-        }
+        graphics.drawImage(_bufferedImage, bx0, by0, bx1, by1, bx0, by0, bx1, by1, null);
     }
 
     // Shifts the image data into the desired format, inside the rectangle only.
@@ -473,4 +378,3 @@ class TileGridOverlay extends Overlay {
         }
     }
 }
-

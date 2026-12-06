@@ -19,7 +19,11 @@ final class TileGridRaster {
     int[] idx = new int[4096];
     int[] alpha = new int[4096];
     int count;
-    boolean sorted; // pixels in row order (done lazily, only once the grid holds still)
+    // per screen pixel: its position in the list + 1 this frame (0 = not drawn yet), so a pixel
+    // covered by several lines is blended once, with the strength of the last line drawn over it
+    // (the same as the old image, where later lines overwrote earlier ones)
+    private int[] slot = new int[0];
+    private int thickness = 1;
 
     /** Which blend to use for the frame buffer image, or -1 if it can't be written directly. */
     static int modeFor(java.awt.Image image) {
@@ -48,28 +52,29 @@ final class TileGridRaster {
         return cm.isAlphaPremultiplied() ? MODE_PREMULTIPLIED : MODE_ALPHA;
     }
 
-    void begin(int w, int h) {
+    void begin(int w, int h, int thickness) {
+        if (slot.length != w * h) {
+            slot = new int[w * h];
+        } else {
+            for (int k = 0; k < count; k++) {
+                slot[idx[k]] = 0;
+            }
+        }
         width = w;
         height = h;
         count = 0;
-        sorted = false;
-    }
-
-    private void ensure(int extra) {
-        if (count + extra > idx.length) {
-            int n = Math.max(idx.length * 2, count + extra);
-            idx = java.util.Arrays.copyOf(idx, n);
-            alpha = java.util.Arrays.copyOf(alpha, n);
-        }
+        this.thickness = Math.max(1, thickness);
     }
 
     /**
-     * A 1-pixel Bresenham line from (x0,y0) up to but not including (x1,y1), repeated side by side
-     * for thicker lines. Leaving out the end pixel means grid segments that meet at a corner don't
-     * cover the same pixel twice (vertical segments also skip their first pixel), so no per-pixel
-     * bookkeeping is needed.
+     * Covers the same pixels as Graphics2D.drawLine with a BasicStroke of the line thickness: a
+     * 1-pixel line with both ends included, or for thicker lines a square-capped rectangle.
      */
-    void line(int x0, int y0, int x1, int y1, int a, int thickness, boolean skipFirst, Rectangle clip) {
+    void line(int x0, int y0, int x1, int y1, int a, Rectangle clip) {
+        if (thickness > 1) {
+            thick(x0, y0, x1, y1, a, clip);
+            return;
+        }
         int cx0 = Math.max(clip.x, 0);
         int cy0 = Math.max(clip.y, 0);
         int cx1 = Math.min(clip.x + clip.width, width);
@@ -80,74 +85,90 @@ final class TileGridRaster {
         }
         int adx = Math.abs(x1 - x0);
         int ady = Math.abs(y1 - y0);
-        boolean steep = ady > adx;
         int steps = Math.max(adx, ady);
         if (steps > 20000) {
             return;
         }
-        ensure((steps + 1) * thickness);
-        int from = -(thickness - 1) / 2;
         int sx = x0 < x1 ? 1 : -1;
         int sy = y0 < y1 ? 1 : -1;
-        for (int o = from; o < from + thickness; o++) {
-            int ax = x0 + (steep ? o : 0);
-            int ay = y0 + (steep ? 0 : o);
-            int err = adx - ady;
-            for (int s = 0; s < steps; s++) {
-                if ((s > 0 || !skipFirst) && ax >= cx0 && ay >= cy0 && ax < cx1 && ay < cy1) {
-                    idx[count] = ay * width + ax;
-                    alpha[count] = a;
-                    count++;
-                }
-                int e2 = 2 * err;
-                if (e2 >= -ady) {
-                    err -= ady;
-                    ax += sx;
-                }
-                if (e2 <= adx) {
-                    err += adx;
-                    ay += sy;
-                }
+        int ax = x0;
+        int ay = y0;
+        int err = adx - ady;
+        for (int s = 0; s <= steps; s++) {
+            if (ax >= cx0 && ay >= cy0 && ax < cx1 && ay < cy1) {
+                put(ay * width + ax, a);
+            }
+            int e2 = 2 * err;
+            if (e2 >= -ady) {
+                err -= ady;
+                ax += sx;
+            }
+            if (e2 <= adx) {
+                err += adx;
+                ay += sy;
             }
         }
     }
 
-    private int[] rowStart = new int[0];
-    private int[] tmpIdx = new int[0];
-    private int[] tmpAlpha = new int[0];
-
     /**
-     * Put the pixels in row order (a counting sort on the row, linear time), so blending walks the
-     * frame buffer front to back instead of jumping around.
+     * A thick line as Java2D fills it: a rectangle around the line, extended by half the width at
+     * both ends (square caps), covering the pixels whose centres fall inside. The 0.25 shift is
+     * Java2D's stroke normalisation; with it the result matches drawLine pixel for pixel.
      */
-    void finish() {
-        if (rowStart.length < height + 1) {
-            rowStart = new int[height + 1];
-        } else {
-            java.util.Arrays.fill(rowStart, 0, height + 1, 0);
+    private void thick(int x0, int y0, int x1, int y1, int a, Rectangle clip) {
+        if (Math.abs(x1 - x0) > 20000 || Math.abs(y1 - y0) > 20000) {
+            return;
         }
-        if (tmpIdx.length < idx.length) {
-            tmpIdx = new int[idx.length];
-            tmpAlpha = new int[idx.length];
+        double w = thickness / 2.0;
+        double fx0 = x0 + 0.25, fy0 = y0 + 0.25, fx1 = x1 + 0.25, fy1 = y1 + 0.25;
+        double dx = fx1 - fx0, dy = fy1 - fy0;
+        double len = Math.sqrt(dx * dx + dy * dy);
+        double ux, uy;
+        if (len == 0) { ux = 1; uy = 0; } else { ux = dx / len; uy = dy / len; }
+        double px = -uy * w, py = ux * w; // half width, sideways
+        double ex = ux * w, ey = uy * w;  // square cap
+        double[] cx = {fx0 - ex + px, fx1 + ex + px, fx1 + ex - px, fx0 - ex - px};
+        double[] cy = {fy0 - ey + py, fy1 + ey + py, fy1 + ey - py, fy0 - ey - py};
+        int cx0 = Math.max(clip.x, 0), cy0 = Math.max(clip.y, 0);
+        int cx1 = Math.min(clip.x + clip.width, width), cy1 = Math.min(clip.y + clip.height, height);
+        double minY = Math.min(Math.min(cy[0], cy[1]), Math.min(cy[2], cy[3]));
+        double maxY = Math.max(Math.max(cy[0], cy[1]), Math.max(cy[2], cy[3]));
+        int ys = Math.max(cy0, (int) Math.ceil(minY - 0.5));
+        int ye = Math.min(cy1 - 1, (int) Math.ceil(maxY - 0.5) - 1);
+        for (int y = ys; y <= ye; y++) {
+            double sy = y + 0.5;
+            double lo = Double.MAX_VALUE, hi = -Double.MAX_VALUE;
+            for (int e = 0; e < 4; e++) {
+                double ax = cx[e], ay = cy[e], bx = cx[(e + 1) & 3], by = cy[(e + 1) & 3];
+                if ((ay <= sy && by > sy) || (by <= sy && ay > sy)) {
+                    double xx = ax + (sy - ay) * (bx - ax) / (by - ay);
+                    lo = Math.min(lo, xx);
+                    hi = Math.max(hi, xx);
+                }
+            }
+            if (lo > hi) continue;
+            int xs = Math.max(cx0, (int) Math.ceil(lo - 0.5));
+            int xe = Math.min(cx1 - 1, (int) Math.ceil(hi - 0.5) - 1);
+            for (int x = xs; x <= xe; x++) {
+                put(y * width + x, a);
+            }
         }
-        for (int k = 0; k < count; k++) {
-            rowStart[idx[k] / width + 1]++;
+    }
+
+    private void put(int i, int a) {
+        int s = slot[i];
+        if (s != 0) {
+            alpha[s - 1] = a; // the last line drawn wins, like drawing over it in the old image
+            return;
         }
-        for (int y = 0; y < height; y++) {
-            rowStart[y + 1] += rowStart[y];
+        if (count == idx.length) {
+            idx = java.util.Arrays.copyOf(idx, count * 2);
+            alpha = java.util.Arrays.copyOf(alpha, count * 2);
         }
-        for (int k = 0; k < count; k++) {
-            int at = rowStart[idx[k] / width]++;
-            tmpIdx[at] = idx[k];
-            tmpAlpha[at] = alpha[k];
-        }
-        int[] t = idx;
-        idx = tmpIdx;
-        tmpIdx = t;
-        t = alpha;
-        alpha = tmpAlpha;
-        tmpAlpha = t;
-        sorted = true;
+        idx[count] = i;
+        alpha[count] = a;
+        count++;
+        slot[i] = count;
     }
 
     private final int[] srcPre = new int[256];
@@ -225,4 +246,3 @@ final class TileGridRaster {
         return (x + 1 + (x >> 8)) >> 8;
     }
 }
-
